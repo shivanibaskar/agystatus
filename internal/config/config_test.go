@@ -27,3 +27,21 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 		t.Fatalf("lines/custom mismatch: %+v", loaded)
 	}
 }
+
+func TestExportImportRoundTrip(t *testing.T) {
+	orig := ByPreset("developer")
+	orig.Theme = "nord"
+	orig.NerdFont = false
+
+	uri, err := ExportString(orig)
+	if err != nil {
+		t.Fatalf("ExportString failed: %v", err)
+	}
+	imported, err := ImportString(uri)
+	if err != nil {
+		t.Fatalf("ImportString failed: %v", err)
+	}
+	if imported.Theme != "nord" || imported.NerdFont != false || len(imported.Lines) != 2 {
+		t.Fatalf("imported mismatch: %+v", imported)
+	}
+}

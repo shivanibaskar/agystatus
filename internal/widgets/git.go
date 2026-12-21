@@ -4,19 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/shivanibaskar/agystatus/internal/cache"
 )
 
-// GitWidget renders git branch, dirty/staged/untracked counts, and ahead/behind status.
-// Uses a 2-second file cache and a hard 80ms timeout so it never lags agy's 300ms refresh.
+// GitWidget renders git branch, dirty/staged/untracked counts, upstream sync, and worktree badge.
+// Uses stale-while-revalidate caching: serves cached status in <0.2ms and refreshes asynchronously
+// in the background so large monorepos never stall agy's 300ms refresh cycle.
 type GitWidget struct{}
 
 type gitSnapshot struct {
 	Branch    string `json:"b"`
+	Worktree  string `json:"w,omitempty"`
 	Staged    int    `json:"s"`
 	Modified  int    `json:"m"`
 	Untracked int    `json:"u"`
@@ -24,9 +28,14 @@ type gitSnapshot struct {
 	Behind    int    `json:"d"`
 }
 
+const (
+	gitFreshTTL = 2 * time.Second
+	gitStaleTTL = 5 * time.Minute
+)
+
 func (GitWidget) ID() string           { return "git" }
 func (GitWidget) Label() string        { return "Git Status" }
-func (GitWidget) Description() string  { return "Branch, dirty counts & upstream sync (cached)" }
+func (GitWidget) Description() string  { return "Branch, worktree, dirty counts & sync (async cached)" }
 func (GitWidget) DefaultPriority() int { return 80 }
 
 func (GitWidget) Render(rc RenderContext) *Segment {
@@ -35,13 +44,16 @@ func (GitWidget) Render(rc RenderContext) *Segment {
 		return nil
 	}
 
-	// Deterministic preview fallback when external subprocesses are disabled (e.g. TUI preview with mock path).
+	// Deterministic preview fallback when external subprocesses are disabled (TUI preview / bench).
 	if rc.DisableExternal {
 		return formatGitSegment(rc, gitSnapshot{Branch: "main", Modified: 2, Staged: 1, Ahead: 1})
 	}
 
 	key := "git:" + dir
-	if raw, fresh, exists := cache.Get(key, 2*time.Second); exists && fresh {
+	if raw, age, exists := cache.GetWithAge(key); exists && age <= gitStaleTTL {
+		if age > gitFreshTTL {
+			triggerAsyncGitRefresh(dir)
+		}
 		if raw == "" {
 			return nil
 		}
@@ -51,15 +63,43 @@ func (GitWidget) Render(rc RenderContext) *Segment {
 		}
 	}
 
-	snap, ok := probeGit(rc.Ctx, dir)
+	// Cold cache: probe inline within an 80ms budget.
+	snap, ok := RefreshGitCache(rc.Ctx, dir)
+	if !ok {
+		return nil
+	}
+	return formatGitSegment(rc, snap)
+}
+
+// RefreshGitCache probes git synchronously (called on cold cache or by background `_refresh-git`).
+func RefreshGitCache(ctx context.Context, dir string) (gitSnapshot, bool) {
+	key := "git:" + dir
+	snap, ok := probeGit(ctx, dir)
 	if !ok {
 		cache.Set(key, "")
-		return nil
+		return gitSnapshot{}, false
 	}
 	if data, err := json.Marshal(snap); err == nil {
 		cache.Set(key, string(data))
 	}
-	return formatGitSegment(rc, snap)
+	return snap, true
+}
+
+// triggerAsyncGitRefresh spawns a detached `agystatus _refresh-git <dir>` process at most once per 2s.
+func triggerAsyncGitRefresh(dir string) {
+	if cache.ShouldThrottle("git-refresh:"+dir, gitFreshTTL) {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	cmd := exec.Command(exe, "_refresh-git", dir)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	_ = cmd.Start()
+	// Intentionally do not Wait(); child exits in ~10-40ms after updating the cache file.
 }
 
 func formatGitSegment(rc RenderContext, s gitSnapshot) *Segment {
@@ -91,6 +131,11 @@ func formatGitSegment(rc RenderContext, s gitSnapshot) *Segment {
 	}
 
 	full := fmt.Sprintf("%s %s", rc.Icons.Git, s.Branch)
+	if s.Worktree != "" && s.Worktree != s.Branch {
+		full += fmt.Sprintf(" [wt:%s]", s.Worktree)
+	} else if s.Worktree != "" {
+		full += " [wt]"
+	}
 	if len(markers) > 0 {
 		full += " " + strings.Join(markers, " ")
 	}
@@ -100,6 +145,9 @@ func formatGitSegment(rc RenderContext, s gitSnapshot) *Segment {
 		shortBranch = shortBranch[:15] + "…"
 	}
 	compact := fmt.Sprintf("%s %s", rc.Icons.Git, shortBranch)
+	if s.Worktree != "" {
+		compact += "·wt"
+	}
 	if dirty {
 		compact += "*"
 	}
@@ -131,6 +179,8 @@ func probeGit(parent context.Context, dir string) (gitSnapshot, bool) {
 	}
 
 	var snap gitSnapshot
+	snap.Worktree = detectWorktree(dir)
+
 	for _, line := range strings.Split(string(out), "\n") {
 		switch {
 		case strings.HasPrefix(line, "# branch.head "):
@@ -168,4 +218,41 @@ func probeGit(parent context.Context, dir string) (gitSnapshot, bool) {
 		}
 	}
 	return snap, snap.Branch != ""
+}
+
+// detectWorktree checks ancestor directories for a `.git` file pointing to `.git/worktrees/<name>`
+// with zero extra subprocess overhead.
+func detectWorktree(dir string) string {
+	cur := dir
+	for i := 0; i < 8; i++ {
+		gitPath := filepath.Join(cur, ".git")
+		info, err := os.Stat(gitPath)
+		if err == nil {
+			if info.IsDir() {
+				return "" // Normal main repo checkout
+			}
+			data, err := os.ReadFile(gitPath)
+			if err != nil {
+				return ""
+			}
+			line := strings.TrimSpace(string(data))
+			if strings.HasPrefix(line, "gitdir:") {
+				target := filepath.ToSlash(strings.TrimSpace(strings.TrimPrefix(line, "gitdir:")))
+				if idx := strings.Index(target, "/.git/worktrees/"); idx >= 0 {
+					wt := target[idx+len("/.git/worktrees/"):]
+					if slash := strings.Index(wt, "/"); slash >= 0 {
+						wt = wt[:slash]
+					}
+					return wt
+				}
+			}
+			return ""
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
 }

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/shivanibaskar/agystatus/internal/cache"
 	"github.com/shivanibaskar/agystatus/internal/config"
 	"github.com/shivanibaskar/agystatus/internal/installer"
 	"github.com/shivanibaskar/agystatus/internal/payload"
@@ -22,6 +24,14 @@ const (
 	secPresets section = iota
 	secWidgets
 	secAppearance
+)
+
+type previewMode int
+
+const (
+	previewNormal previewMode = iota
+	previewHighLoad
+	previewLive
 )
 
 var (
@@ -41,11 +51,13 @@ type model struct {
 	binaryPath   string
 	sec          section
 	cursor       int
+	activeLine   int // 0 = Line 1, 1 = Line 2
 	presets      []config.PresetInfo
 	allWidgets   []widgets.Widget
 	themes       []string
 	previewWidth int
-	highLoad     bool
+	mode         previewMode
+	livePayload  *payload.Input
 	termWidth    int
 	statusMsg    string
 	isErr        bool
@@ -53,6 +65,15 @@ type model struct {
 
 // Run launches the interactive live-preview configurator TUI.
 func Run(cfg config.Config, cfgPath, binaryPath string) error {
+	var live *payload.Input
+	initialMode := previewNormal
+	if raw, ok := cache.ReadLastPayload(); ok {
+		if parsed, err := payload.Parse(bytes.NewReader(raw)); err == nil && parsed != nil {
+			live = parsed
+			initialMode = previewLive
+		}
+	}
+
 	m := model{
 		cfg:          cfg,
 		cfgPath:      cfgPath,
@@ -61,6 +82,8 @@ func Run(cfg config.Config, cfgPath, binaryPath string) error {
 		allWidgets:   widgets.All(),
 		themes:       theme.Names(),
 		previewWidth: 100,
+		mode:         initialMode,
+		livePayload:  live,
 		termWidth:    100,
 	}
 	p := tea.NewProgram(m, tea.WithAltScreen())
@@ -122,6 +145,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 
+		case "[", "]":
+			if m.sec == secWidgets {
+				m.activeLine = (m.activeLine + 1) % 2
+				m.statusMsg = fmt.Sprintf("Editing Line %d", m.activeLine+1)
+			}
+			return m, nil
+
+		case "m":
+			if m.sec == secWidgets {
+				m.moveWidgetBetweenLines()
+			}
+			return m, nil
+
 		case "w":
 			widths := []int{110, 80, 58, 42}
 			next := widths[0]
@@ -136,12 +172,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "d":
-			m.highLoad = !m.highLoad
-			if m.highLoad {
-				m.statusMsg = "Preview scenario: High Load (85% ctx, 200k+, subagent, low quota)"
-			} else {
-				m.statusMsg = "Preview scenario: Normal Session"
-			}
+			m.cyclePreviewMode()
 			return m, nil
 
 		case "s":
@@ -181,19 +212,38 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.handleSelect()
 			return m, nil
 
-		case "K": // Move widget up on line 1
+		case "K":
 			if m.sec == secWidgets {
-				m.moveWidget(-1)
+				m.reorderWidget(-1)
 			}
 			return m, nil
-		case "J": // Move widget down on line 1
+		case "J":
 			if m.sec == secWidgets {
-				m.moveWidget(1)
+				m.reorderWidget(1)
 			}
 			return m, nil
 		}
 	}
 	return m, nil
+}
+
+func (m *model) cyclePreviewMode() {
+	switch m.mode {
+	case previewLive:
+		m.mode = previewNormal
+		m.statusMsg = "Preview scenario: Normal Mock"
+	case previewNormal:
+		m.mode = previewHighLoad
+		m.statusMsg = "Preview scenario: High Load (85% ctx, 200k+, subagent, low quota)"
+	case previewHighLoad:
+		if m.livePayload != nil {
+			m.mode = previewLive
+			m.statusMsg = "Preview scenario: Live captured agy session"
+		} else {
+			m.mode = previewNormal
+			m.statusMsg = "Preview scenario: Normal Mock"
+		}
+	}
 }
 
 func (m model) maxCursor() int {
@@ -204,6 +254,18 @@ func (m model) maxCursor() int {
 		return len(m.allWidgets)
 	default:
 		return 5 // Theme, Style, NerdFont, ContextBar, SubagentCost
+	}
+}
+
+func (m *model) ensureLines(n int) {
+	for len(m.cfg.Lines) < n {
+		m.cfg.Lines = append(m.cfg.Lines, []string{})
+	}
+}
+
+func (m *model) pruneEmptyTrailingLines() {
+	for len(m.cfg.Lines) > 1 && len(m.cfg.Lines[len(m.cfg.Lines)-1]) == 0 {
+		m.cfg.Lines = m.cfg.Lines[:len(m.cfg.Lines)-1]
 	}
 }
 
@@ -220,14 +282,13 @@ func (m *model) handleSelect() {
 			return
 		}
 		id := m.allWidgets[m.cursor].ID()
-		if m.hasWidget(id) {
+		if lineIdx := m.widgetLine(id); lineIdx == m.activeLine {
 			m.removeWidget(id)
+			m.pruneEmptyTrailingLines()
 		} else {
-			if len(m.cfg.Lines) == 0 {
-				m.cfg.Lines = [][]string{{id}}
-			} else {
-				m.cfg.Lines[0] = append(m.cfg.Lines[0], id)
-			}
+			m.removeWidget(id)
+			m.ensureLines(m.activeLine + 1)
+			m.cfg.Lines[m.activeLine] = append(m.cfg.Lines[m.activeLine], id)
 		}
 
 	case secAppearance:
@@ -260,15 +321,15 @@ func (m *model) handleSelect() {
 	}
 }
 
-func (m model) hasWidget(id string) bool {
-	for _, line := range m.cfg.Lines {
+func (m model) widgetLine(id string) int {
+	for li, line := range m.cfg.Lines {
 		for _, w := range line {
 			if w == id {
-				return true
+				return li
 			}
 		}
 	}
-	return false
+	return -1
 }
 
 func (m *model) removeWidget(id string) {
@@ -283,22 +344,56 @@ func (m *model) removeWidget(id string) {
 	}
 }
 
-func (m *model) moveWidget(delta int) {
-	if len(m.cfg.Lines) == 0 || m.cursor < 0 || m.cursor >= len(m.allWidgets) {
+func (m *model) moveWidgetBetweenLines() {
+	if m.cursor < 0 || m.cursor >= len(m.allWidgets) {
 		return
 	}
 	id := m.allWidgets[m.cursor].ID()
-	line := m.cfg.Lines[0]
+	cur := m.widgetLine(id)
+	if cur < 0 {
+		return
+	}
+	target := (cur + 1) % 2
+	m.removeWidget(id)
+	m.ensureLines(target + 1)
+	m.cfg.Lines[target] = append(m.cfg.Lines[target], id)
+	m.pruneEmptyTrailingLines()
+	m.statusMsg = fmt.Sprintf("Moved %s to Line %d", id, target+1)
+}
+
+func (m *model) reorderWidget(delta int) {
+	if m.cursor < 0 || m.cursor >= len(m.allWidgets) {
+		return
+	}
+	id := m.allWidgets[m.cursor].ID()
+	li := m.widgetLine(id)
+	if li < 0 || li >= len(m.cfg.Lines) {
+		return
+	}
+	line := m.cfg.Lines[li]
 	for i, w := range line {
 		if w == id {
 			j := i + delta
 			if j >= 0 && j < len(line) {
 				line[i], line[j] = line[j], line[i]
-				m.statusMsg = fmt.Sprintf("Reordered %s", id)
+				m.statusMsg = fmt.Sprintf("Reordered %s on Line %d", id, li+1)
 			}
 			return
 		}
 	}
+}
+
+func themeSwatches(name string) string {
+	p := theme.Get(name)
+	colors := []theme.RGB{p.Accent, p.Secondary, p.Info, p.Good, p.Warn, p.Crit}
+	var b strings.Builder
+	for _, c := range colors {
+		b.WriteString(theme.Fg(c))
+		b.WriteString("██")
+		b.WriteString(theme.Reset)
+		b.WriteString(" ")
+	}
+	return strings.TrimRight(b.String(), " ")
 }
 
 func (m model) View() string {
@@ -310,16 +405,24 @@ func (m model) View() string {
 	b.WriteString("\n\n")
 
 	// Live preview pane
-	var mock *payload.Input
-	scenario := "Normal"
-	if m.highLoad {
-		mock = payload.MockHighLoad(m.previewWidth)
-		scenario = "High Load"
-	} else {
-		mock = payload.MockAgy(m.previewWidth)
+	var previewIn *payload.Input
+	var scenario string
+	disableExternal := true
+	switch m.mode {
+	case previewLive:
+		previewIn = m.livePayload
+		scenario = "Live agy Session"
+		disableExternal = false
+	case previewHighLoad:
+		previewIn = payload.MockHighLoad(m.previewWidth)
+		scenario = "High Load Mock"
+	default:
+		previewIn = payload.MockAgy(m.previewWidth)
+		scenario = "Normal Mock"
 	}
-	rendered := render.Render(context.Background(), mock, m.cfg, render.Options{
-		DisableExternal: true,
+
+	rendered := render.Render(context.Background(), previewIn, m.cfg, render.Options{
+		DisableExternal: disableExternal,
 		WidthOverride:   m.previewWidth,
 	})
 	previewHeader := mutedText.Render(fmt.Sprintf("Live Preview  ·  %d cols  ·  %s  (press [w] width, [d] scenario)", m.previewWidth, scenario))
@@ -365,17 +468,20 @@ func (m model) View() string {
 		}
 
 	case secWidgets:
-		b.WriteString(mutedText.Render("Space/Enter toggle  ·  Shift+K/J reorder on Line 1") + "\n")
+		b.WriteString(mutedText.Render(fmt.Sprintf("Target: Line %d  ·  Space/Enter toggle  ·  [m] swap Line 1/2  ·  [/] target line  ·  Shift+K/J reorder", m.activeLine+1)) + "\n")
 		for i, w := range m.allWidgets {
 			prefix := "  "
 			if i == m.cursor {
 				prefix = "▸ "
 			}
-			check := "[ ]"
-			if m.hasWidget(w.ID()) {
-				check = "[x]"
+			badge := "[  ]"
+			switch m.widgetLine(w.ID()) {
+			case 0:
+				badge = "[L1]"
+			case 1:
+				badge = "[L2]"
 			}
-			line := fmt.Sprintf("%s%s %-10s %s", prefix, check, w.ID(), w.Description())
+			line := fmt.Sprintf("%s%s %-9s %s", prefix, badge, w.ID(), w.Description())
 			if i == m.cursor {
 				b.WriteString(selectedRow.Render(line))
 			} else {
@@ -386,7 +492,7 @@ func (m model) View() string {
 
 	case secAppearance:
 		rows := []struct{ k, v string }{
-			{"Theme", m.cfg.Theme},
+			{"Theme", fmt.Sprintf("%-13s %s", m.cfg.Theme, themeSwatches(m.cfg.Theme))},
 			{"Separator Style", string(m.cfg.Style)},
 			{"Nerd Font Icons", fmt.Sprintf("%v", m.cfg.NerdFont)},
 			{"Context Progress Bar", fmt.Sprintf("%v", m.cfg.ContextBar)},
@@ -405,6 +511,14 @@ func (m model) View() string {
 			}
 			b.WriteString("\n")
 		}
+		b.WriteString("\n" + mutedText.Render("Palettes:") + "\n")
+		for _, t := range m.themes {
+			marker := "  "
+			if t == m.cfg.Theme {
+				marker = "• "
+			}
+			b.WriteString(fmt.Sprintf("%s%-13s %s\n", marker, t, themeSwatches(t)))
+		}
 	}
 
 	b.WriteString("\n")
@@ -418,7 +532,7 @@ func (m model) View() string {
 	}
 
 	b.WriteString("\n")
-	b.WriteString(mutedText.Render("↑/↓ move · Tab switch tab · Enter select · [w] width · [d] load · [s] save · [i] save & install to agy · [q] quit"))
+	b.WriteString(mutedText.Render("↑/↓ move · Tab switch · Enter select · [w] width · [d] scenario · [s] save · [i] save & install · [q] quit"))
 	b.WriteString("\n")
 	return b.String()
 }

@@ -1,0 +1,25 @@
+{
+  "name": "agystatus",
+  "version": "0.1.0",
+  "description": "Blazing-fast, responsive native status line for Google Antigravity CLI (agy) & Claude Code",
+  "bin": {
+    "agystatus": "./bin/agystatus.js"
+  },
+  "files": [
+    "bin/agystatus.js",
+    "README.md"
+  ],
+  "keywords": [
+    "antigravity",
+    "agy",
+    "claude-code",
+    "statusline",
+    "powerline",
+    "terminal",
+    "tui"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}

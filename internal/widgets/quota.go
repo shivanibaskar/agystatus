@@ -7,12 +7,13 @@ import (
 	"strings"
 )
 
-// QuotaWidget renders agy quota buckets (remaining % + reset countdown) or Claude Code rate_limits.
+// QuotaWidget renders agy quota buckets (remaining %, reset countdown, and burn-rate pace alerts)
+// or Claude Code rate_limits.
 type QuotaWidget struct{}
 
 func (QuotaWidget) ID() string           { return "quota" }
-func (QuotaWidget) Label() string        { return "Quota & Reset" }
-func (QuotaWidget) Description() string  { return "Remaining quota % and reset countdown" }
+func (QuotaWidget) Label() string        { return "Quota & Pace" }
+func (QuotaWidget) Description() string  { return "Remaining quota %, burn-rate alert & reset timer" }
 func (QuotaWidget) DefaultPriority() int { return 85 }
 
 func (QuotaWidget) Render(rc RenderContext) *Segment {
@@ -46,7 +47,8 @@ func (QuotaWidget) Render(rc RenderContext) *Segment {
 		if found {
 			b := rc.Input.Quota[bestKey]
 			remPct := math.Round(bestRem * 100)
-			return buildQuotaSegment(rc, remPct, b.ResetInSeconds, shortBucketLabel(bestKey, b.Label))
+			label := shortBucketLabel(bestKey, b.Label)
+			return buildQuotaSegment(rc, remPct, b.ResetInSeconds, label, inferWindowSeconds(bestKey, label))
 		}
 	}
 
@@ -57,21 +59,21 @@ func (QuotaWidget) Render(rc RenderContext) *Segment {
 			if remPct < 0 {
 				remPct = 0
 			}
-			return buildQuotaSegment(rc, remPct, rc.Input.RateLimits.FiveHour.ResetInSeconds, "5h")
+			return buildQuotaSegment(rc, remPct, rc.Input.RateLimits.FiveHour.ResetInSeconds, "5h", 5*3600)
 		}
 		if rc.Input.RateLimits.SevenDay != nil && rc.Input.RateLimits.SevenDay.UsedPercentage != nil {
 			remPct := math.Round(100 - *rc.Input.RateLimits.SevenDay.UsedPercentage)
 			if remPct < 0 {
 				remPct = 0
 			}
-			return buildQuotaSegment(rc, remPct, rc.Input.RateLimits.SevenDay.ResetInSeconds, "7d")
+			return buildQuotaSegment(rc, remPct, rc.Input.RateLimits.SevenDay.ResetInSeconds, "7d", 7*24*3600)
 		}
 	}
 
 	return nil
 }
 
-func buildQuotaSegment(rc RenderContext, remPct float64, resetSec *int64, bucketLabel string) *Segment {
+func buildQuotaSegment(rc RenderContext, remPct float64, resetSec *int64, bucketLabel string, windowSec int64) *Segment {
 	role := RoleGood
 	if remPct <= 15 {
 		role = RoleCrit
@@ -80,13 +82,23 @@ func buildQuotaSegment(rc RenderContext, remPct float64, resetSec *int64, bucket
 	}
 
 	resetStr := ""
+	paceHint := ""
 	if resetSec != nil && *resetSec > 0 {
 		resetStr = formatDuration(*resetSec)
+		if eta, hot := computePaceETA(remPct/100.0, *resetSec, windowSec); hot {
+			paceHint = fmt.Sprintf("~%s left", formatDuration(eta))
+			if role == RoleGood {
+				role = RoleWarn
+			}
+		}
 	}
 
 	full := fmt.Sprintf("%s %.0f%%", rc.Icons.Quota, remPct)
 	if bucketLabel != "" {
 		full = fmt.Sprintf("%s %s %.0f%%", rc.Icons.Quota, bucketLabel, remPct)
+	}
+	if paceHint != "" {
+		full += " (" + paceHint + ")"
 	}
 	if resetStr != "" {
 		full += " ↻" + resetStr
@@ -105,6 +117,44 @@ func buildQuotaSegment(rc RenderContext, remPct float64, resetSec *int64, bucket
 		Priority: 85,
 		Role:     role,
 		Bold:     role == RoleCrit,
+	}
+}
+
+// computePaceETA checks whether consumption is significantly ahead of the elapsed fraction of
+// the quota window. If projected exhaustion happens before reset, it returns (etaSeconds, true).
+func computePaceETA(remFrac float64, resetSec int64, windowSec int64) (int64, bool) {
+	if windowSec <= 0 || resetSec <= 0 || resetSec >= windowSec || remFrac <= 0 {
+		return 0, false
+	}
+	elapsedSec := float64(windowSec - resetSec)
+	elapsedFrac := elapsedSec / float64(windowSec)
+	usedFrac := 1.0 - remFrac
+	// Wait until at least 5% of window has elapsed and user is >20% ahead of linear pace.
+	if elapsedFrac < 0.05 || usedFrac <= elapsedFrac+0.20 {
+		return 0, false
+	}
+	burnRatePerSec := usedFrac / elapsedSec
+	if burnRatePerSec <= 0 {
+		return 0, false
+	}
+	etaSec := int64(remFrac / burnRatePerSec)
+	if etaSec <= 0 || etaSec >= resetSec {
+		return 0, false
+	}
+	return etaSec, true
+}
+
+func inferWindowSeconds(key, label string) int64 {
+	s := strings.ToLower(key + " " + label)
+	switch {
+	case strings.Contains(s, "5h"):
+		return 5 * 3600
+	case strings.Contains(s, "7d") || strings.Contains(s, "week"):
+		return 7 * 24 * 3600
+	case strings.Contains(s, "24h") || strings.Contains(s, "1d") || strings.Contains(s, "day"):
+		return 24 * 3600
+	default:
+		return 0
 	}
 }
 

@@ -1,19 +1,24 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/shivanibaskar/agystatus/internal/cache"
 	"github.com/shivanibaskar/agystatus/internal/config"
 	"github.com/shivanibaskar/agystatus/internal/installer"
 	"github.com/shivanibaskar/agystatus/internal/payload"
 	"github.com/shivanibaskar/agystatus/internal/render"
 	"github.com/shivanibaskar/agystatus/internal/tui"
+	"github.com/shivanibaskar/agystatus/internal/widgets"
 )
 
 var version = "dev"
@@ -21,6 +26,13 @@ var version = "dev"
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "_refresh-git":
+			if len(os.Args) > 2 {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				widgets.RefreshGitCache(ctx, os.Args[2])
+			}
+			return
 		case "init":
 			runInit(os.Args[2:])
 			return
@@ -29,6 +41,15 @@ func main() {
 			return
 		case "preview":
 			runPreview(os.Args[2:])
+			return
+		case "inspect":
+			runInspect()
+			return
+		case "export":
+			runExport(os.Args[2:])
+			return
+		case "import":
+			runImport(os.Args[2:])
 			return
 		case "bench":
 			runBench(os.Args[2:])
@@ -66,7 +87,12 @@ func runRenderMode() {
 	defer cancel()
 
 	// Never exit non-zero in render mode so agy never auto-disables the status line.
-	in, _ := payload.Parse(os.Stdin)
+	raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 2 {
+		cache.SaveLastPayload(trimmed)
+	}
+	in, _ := payload.Parse(bytes.NewReader(trimmed))
 	cfg, _ := config.Load(config.DefaultPath())
 	out := render.Render(ctx, in, cfg, render.Options{})
 	if out != "" {
@@ -79,12 +105,23 @@ func runInit(args []string) {
 	preset := fs.String("preset", "powerline", "Preset name (powerline, minimal, developer, quota-guard, compact)")
 	target := fs.String("target", "agy", "CLI target: agy, claude, or all")
 	stack := fs.Bool("stack", false, "Stack custom status line with default agy status line")
+	forceNerd := fs.Bool("nerd-font", false, "Force Nerd Font Powerline glyphs")
 	noNerd := fs.Bool("no-nerd-font", false, "Use clean Unicode/ASCII icons instead of Nerd Font glyphs")
 	_ = fs.Parse(args)
 
 	cfg := config.ByPreset(*preset)
-	if *noNerd {
+	if *forceNerd {
+		cfg.NerdFont = true
+	} else if *noNerd {
 		cfg.NerdFont = false
+	} else if cfg.NerdFont {
+		// Smart auto-detection: avoid rendering tofu boxes when no Nerd Font is installed.
+		if found, fontName := installer.DetectNerdFont(); !found {
+			cfg.NerdFont = false
+			fmt.Println("ℹ No Nerd Font detected — enabled clean Unicode icons (pass --nerd-font to force Powerline glyphs).")
+		} else {
+			fmt.Printf("✓ Detected Nerd Font (%s)\n", fontName)
+		}
 	}
 
 	cfgPath := config.DefaultPath()
@@ -92,7 +129,7 @@ func runInit(args []string) {
 		fmt.Fprintf(os.Stderr, "error saving config: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("✓ Wrote config: %s (preset=%s)\n", cfgPath, cfg.Preset)
+	fmt.Printf("✓ Wrote config: %s (preset=%s, nerd_font=%v)\n", cfgPath, cfg.Preset, cfg.NerdFont)
 
 	binPath, err := os.Executable()
 	if err != nil {
@@ -102,8 +139,7 @@ func runInit(args []string) {
 		binPath = resolved
 	}
 
-	targets := resolveTargets(*target)
-	for _, t := range targets {
+	for _, t := range resolveTargets(*target) {
 		sp, err := installer.SettingsPath(t)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error resolving %s settings path: %v\n", t, err)
@@ -151,12 +187,22 @@ func runPreview(args []string) {
 	preset := fs.String("preset", "", "Preview a specific preset without saving")
 	themeName := fs.String("theme", "", "Override theme name")
 	highLoad := fs.Bool("high-load", false, "Use stressed session mock (85% context, 200k+, subagent, low quota)")
+	live := fs.Bool("live", false, "Use the last captured live agy payload")
 	allPresets := fs.Bool("all", false, "Preview all built-in presets")
 	noColor := fs.Bool("no-color", false, "Disable ANSI colors")
 	_ = fs.Parse(args)
 
 	var in *payload.Input
-	if *highLoad {
+	disableExternal := true
+	if *live {
+		raw, ok := cache.ReadLastPayload()
+		if !ok {
+			fmt.Fprintf(os.Stderr, "no live payload captured yet (%s); run agy with agystatus active first\n", cache.LastPayloadPath())
+			os.Exit(1)
+		}
+		in, _ = payload.Parse(bytes.NewReader(raw))
+		disableExternal = false
+	} else if *highLoad {
 		in = payload.MockHighLoad(*width)
 	} else {
 		in = payload.MockAgy(*width)
@@ -170,7 +216,7 @@ func runPreview(args []string) {
 			}
 			fmt.Printf("\n[%s] (%s)\n", p.Name, p.Description)
 			fmt.Println(render.Render(context.Background(), in, cfg, render.Options{
-				DisableExternal: true,
+				DisableExternal: disableExternal,
 				NoColor:         *noColor,
 				WidthOverride:   *width,
 			}))
@@ -189,10 +235,73 @@ func runPreview(args []string) {
 		cfg.Theme = *themeName
 	}
 	fmt.Println(render.Render(context.Background(), in, cfg, render.Options{
-		DisableExternal: true,
+		DisableExternal: disableExternal,
 		NoColor:         *noColor,
 		WidthOverride:   *width,
 	}))
+}
+
+func runInspect() {
+	raw, ok := cache.ReadLastPayload()
+	if !ok {
+		fmt.Printf("No live payload captured yet at %s.\nOnce agy invokes agystatus, run `agystatus inspect` to inspect the live JSON fields.\n", cache.LastPayloadPath())
+		return
+	}
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, raw, "", "  "); err != nil {
+		fmt.Println(string(raw))
+		return
+	}
+	fmt.Println(pretty.String())
+}
+
+func runExport(args []string) {
+	fs := flag.NewFlagSet("export", flag.ExitOnError)
+	rawToml := fs.Bool("toml", false, "Print raw config.toml instead of compact agystatus:// URI")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load(config.DefaultPath())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error loading config: %v\n", err)
+		os.Exit(1)
+	}
+	if *rawToml {
+		data, err := os.ReadFile(config.DefaultPath())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "no config file yet; run `agystatus init` first\n")
+			os.Exit(1)
+		}
+		fmt.Print(string(data))
+		return
+	}
+	uri, err := config.ExportString(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "export failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(uri)
+}
+
+func runImport(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: agystatus import <agystatus://v1/... | path/to/config.toml>")
+		os.Exit(1)
+	}
+	src := args[0]
+	if data, err := os.ReadFile(src); err == nil {
+		src = string(data)
+	}
+	cfg, err := config.ImportString(src)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "import failed: %v\n", err)
+		os.Exit(1)
+	}
+	cfgPath := config.DefaultPath()
+	if err := config.Save(cfgPath, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "error saving config: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("✓ Imported preset into %s (theme=%s, style=%s)\n", cfgPath, cfg.Theme, cfg.Style)
 }
 
 func runBench(args []string) {
@@ -222,6 +331,16 @@ func runDoctor() {
 		fmt.Printf("Config:  %s (found)\n", cfgPath)
 	} else {
 		fmt.Printf("Config:  %s (using defaults; run `agystatus init` to create)\n", cfgPath)
+	}
+	if found, fontName := installer.DetectNerdFont(); found {
+		fmt.Printf("Fonts:   Nerd Font detected (%s)\n", fontName)
+	} else {
+		fmt.Printf("Fonts:   No Nerd Font detected (use --no-nerd-font for clean Unicode icons)\n")
+	}
+	if _, ok := cache.ReadLastPayload(); ok {
+		fmt.Printf("Live:    captured session payload at %s\n", cache.LastPayloadPath())
+	} else {
+		fmt.Printf("Live:    no session payload captured yet\n")
 	}
 	for _, t := range []installer.Target{installer.TargetAgy, installer.TargetClaude} {
 		sp, err := installer.SettingsPath(t)
@@ -266,17 +385,18 @@ Usage:
   agystatus init [flags]              Write config & install into agy (or Claude Code)
   agystatus uninstall [flags]         Remove statusLine from settings.json
   agystatus preview [flags]           Preview rendered status line at any terminal width
+  agystatus inspect                   Pretty-print the last live JSON payload from agy
+  agystatus export [--toml]           Export shareable agystatus://v1/... preset string
+  agystatus import <uri-or-file>      Import a shared preset string or config.toml
   agystatus bench [-n 1000]           Measure average render latency
-  agystatus doctor                    Verify binary, config, and CLI installations
+  agystatus doctor                    Verify binary, fonts, config, and CLI wiring
   agystatus version                   Print version
-
-Piped mode (used automatically by agy / Claude Code):
-  echo '{"model":{"display_name":"Gemini 4 Neon"}}' | agystatus
 
 Examples:
   agystatus init --preset powerline
-  agystatus init --preset minimal --no-nerd-font --target all
+  agystatus init --preset minimal --target all
   agystatus preview --all --width 90
-  agystatus preview --high-load --width 60
+  agystatus preview --live --width 72
+  agystatus export
 `)
 }

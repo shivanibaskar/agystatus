@@ -65,6 +65,7 @@ var builtins = []Widget{
 	ContextWidget{},
 	QuotaWidget{},
 	CostWidget{},
+	TitleWidget{},
 	SpeedWidget{},
 }
 

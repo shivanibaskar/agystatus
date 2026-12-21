@@ -5,8 +5,8 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/shivanibaskar/agystatus/internal/config"
 	"github.com/shivanibaskar/agystatus/internal/payload"
 	"github.com/shivanibaskar/agystatus/internal/theme"
@@ -452,28 +452,10 @@ func textColor(s *widgets.Segment, pal theme.Palette) theme.RGB {
 	}
 }
 
-// visibleWidth counts printable column width while ignoring ANSI CSI sequences.
+// visibleWidth computes exact terminal cell width (ignoring ANSI CSI/OSC escapes
+// and accurately measuring double-width emojis, CJK, and grapheme clusters).
 func visibleWidth(s string) int {
-	w := 0
-	inEsc := false
-	for i := 0; i < len(s); {
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			inEsc = true
-			i += 2
-			continue
-		}
-		if inEsc {
-			if (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') {
-				inEsc = false
-			}
-			i++
-			continue
-		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		w++
-		i += size
-	}
-	return w
+	return ansi.StringWidth(s)
 }
 
 // VisibleWidth exposes ANSI-stripped width measurement for tests and TUI layout.

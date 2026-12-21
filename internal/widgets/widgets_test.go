@@ -96,3 +96,46 @@ func TestSpeedWidgetTailRead(t *testing.T) {
 		t.Fatalf("estimateTokPerSec = (%v, %v), want (80, true)", tps, ok)
 	}
 }
+
+func TestQuotaPaceAlertTriggersWhenBurningHot(t *testing.T) {
+	// 5h window (18000s): 1h elapsed (reset in 14400s => 20% elapsed), 60% used (40% remaining).
+	rem := 0.40
+	reset := int64(14400)
+	in := &payload.Input{
+		Quota: payload.QuotaMap{
+			"gemini-5h": {RemainingFraction: &rem, ResetInSeconds: &reset},
+		},
+	}
+	seg := (QuotaWidget{}).Render(testRC(in))
+	if seg == nil {
+		t.Fatal("expected quota segment")
+	}
+	if seg.Role != RoleWarn {
+		t.Errorf("expected RoleWarn when burning ahead of pace, got %v", seg.Role)
+	}
+	if !strings.Contains(seg.Full, "left") {
+		t.Errorf("expected burn-rate ETA hint in Full, got %q", seg.Full)
+	}
+}
+
+func TestTitleWidgetTruncation(t *testing.T) {
+	in := &payload.Input{ConversationTitle: "Refactor authentication middleware and add OAuth2 PKCE"}
+	seg := (TitleWidget{}).Render(testRC(in))
+	if seg == nil {
+		t.Fatal("expected title segment")
+	}
+	if len([]rune(seg.Full)) > 28 || len([]rune(seg.Compact)) > 16 {
+		t.Errorf("title exceeded bounds: full=%q compact=%q", seg.Full, seg.Compact)
+	}
+}
+
+func TestDetectWorktree(t *testing.T) {
+	dir := t.TempDir()
+	gitFile := filepath.Join(dir, ".git")
+	if err := os.WriteFile(gitFile, []byte("gitdir: /repo/.git/worktrees/feature-auth\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectWorktree(dir); got != "feature-auth" {
+		t.Fatalf("detectWorktree = %q, want feature-auth", got)
+	}
+}

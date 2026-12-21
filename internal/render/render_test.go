@@ -65,6 +65,14 @@ func TestNoColorStripsANSI(t *testing.T) {
 	}
 }
 
+func TestVisibleWidthHandlesWideEmojisAndANSI(t *testing.T) {
+	styled := "\x1b[38;2;203;166;247m⚡ Neon\x1b[0m"
+	// ⚡ is 2 cells wide + " Neon" (5 cells) = 7 cells.
+	if got := VisibleWidth(styled); got != 7 {
+		t.Fatalf("VisibleWidth(%q) = %d, want 7", styled, got)
+	}
+}
+
 func BenchmarkRenderPowerline(b *testing.B) {
 	cfg := config.ByPreset("powerline")
 	in := payload.MockAgy(100)
