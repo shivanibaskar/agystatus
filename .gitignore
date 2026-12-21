@@ -1,0 +1,14 @@
+# Binaries
+/agystatus
+dist/
+bin/
+*.exe
+
+# Coverage & profiling
+coverage.out
+*.prof
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
