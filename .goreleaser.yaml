@@ -32,6 +32,27 @@ archives:
 checksum:
   name_template: checksums.txt
 
+brews:
+  - name: agystatus
+    homepage: https://github.com/shivanibaskar/agystatus
+    description: "Blazing-fast, width-aware native status line for Google Antigravity CLI (agy) & Claude Code"
+    license: MIT
+    directory: Formula
+    skip_upload: "{{ if not .Env.HOMEBREW_TAP_GITHUB_TOKEN }}true{{ else }}false{{ end }}"
+    repository:
+      owner: shivanibaskar
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    commit_author:
+      name: goreleaserbot
+      email: bot@goreleaser.com
+    caveats: |
+      Run `agystatus init` to wire agystatus into Antigravity CLI (agy),
+      or run `agystatus` to launch the interactive live-preview TUI.
+    test: |
+      system "#{bin}/agystatus", "version"
+
 changelog:
   sort: asc
   filters:

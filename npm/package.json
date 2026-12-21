@@ -1,7 +1,7 @@
 {
   "name": "agystatus",
-  "version": "0.1.0",
-  "description": "Blazing-fast, responsive native status line for Google Antigravity CLI (agy) & Claude Code",
+  "version": "0.2.0",
+  "description": "Blazing-fast, width-aware native status line for Google Antigravity CLI (agy) & Claude Code",
   "bin": {
     "agystatus": "./bin/agystatus.js"
   },
@@ -9,6 +9,15 @@
     "bin/agystatus.js",
     "README.md"
   ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shivanibaskar/agystatus.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/shivanibaskar/agystatus#readme",
+  "bugs": {
+    "url": "https://github.com/shivanibaskar/agystatus/issues"
+  },
   "keywords": [
     "antigravity",
     "agy",

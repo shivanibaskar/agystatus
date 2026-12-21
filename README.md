@@ -20,17 +20,22 @@ Written in Go as a single zero-dependency native binary for **macOS, Linux, and 
 
 ## Quick Start
 
-### Option 1: One-Line Installer (macOS & Linux)
+### Option 1: Homebrew (macOS & Linux)
+```bash
+brew install shivanibaskar/tap/agystatus
+```
+
+### Option 2: One-Line Installer (macOS & Linux)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shivanibaskar/agystatus/main/scripts/install.sh | sh
 ```
 
-### Option 2: Zero-Install via `npx` (runs the cached native binary)
+### Option 3: Zero-Install via `npx` (runs the cached native binary)
 ```bash
 npx agystatus init
 ```
 
-### Option 3: Build from Source (Go 1.24+)
+### Option 4: Build from Source (Go 1.24+)
 ```bash
 git clone https://github.com/shivanibaskar/agystatus.git
 cd agystatus
